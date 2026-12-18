@@ -1,8 +1,10 @@
 package io.floci.aws.services.codeartifact;
 
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.Digests;
 import io.floci.aws.core.common.StreamingResponses;
 import io.floci.aws.services.codeartifact.CodeArtifactService.AuthorizationTokenScope;
+import io.floci.aws.services.codeartifact.ReposiliteSidecarClient.FetchedArtifact;
 import io.floci.aws.services.codeartifact.ReposiliteSidecarClient.StreamedArtifact;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.Consumes;
@@ -19,12 +21,20 @@ import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Serves the real Maven repository wire protocol behind the URL {@code GetRepositoryEndpoint}
@@ -46,6 +56,16 @@ import java.util.function.Consumer;
  */
 @Path("/codeartifact/maven/{domain}/{repository}/{gav:.+}")
 public class CodeArtifactMavenController {
+
+    private static final String METADATA_FILE = "maven-metadata.xml";
+
+    /** The checksum siblings of {@value #METADATA_FILE} a Maven client may verify it against, by extension. */
+    private static final Map<String, Function<byte[], String>> METADATA_CHECKSUMS = Map.of("md5", Digests::md5Hex,
+            "sha1", Digests::sha1Hex, "sha256", Digests::sha256Hex, "sha512", Digests::sha512Hex);
+
+    /** One {@code <version>} entry of a metadata file's {@code versions} list, with the indentation and line break
+     * around it. */
+    private static final Pattern LISTED_VERSION = Pattern.compile("[ \\t]*<version>([^<]*)</version>[ \\t]*(\\r?\\n)?");
 
     private final CodeArtifactService service;
     private final ReposiliteSidecarClient reposilite;
@@ -262,7 +282,78 @@ public class CodeArtifactMavenController {
             artifact.ifPresent(a -> StreamingResponses.closeQuietly(a.content()));
             artifact = reposilite.fetchArtifactStreamed(scope.repoId(), gav);
         }
+        if (artifact.isPresent()) {
+            Optional<Response> listed = listedVersionsOnly(scope, domain, repository, gav, artifact.get());
+            if (listed.isPresent()) {
+                return listed.get();
+            }
+        }
         return artifact.map(this::toResponse).orElseGet(() -> Response.status(Response.Status.NOT_FOUND).build());
+    }
+
+    /**
+     * The artifact-level {@value #METADATA_FILE}, or one of its checksum siblings, with the versions {@link
+     * CodeArtifactService#containerBackedVersionsLeftOffPackageLists} names taken out of its {@code versions} list,
+     * the one {@code mvn} and Gradle resolve a version range or a dynamic version against: the user guide's packages
+     * overview keeps an Unlisted, Archived or Disposed version out of "the list of versions returned to package
+     * managers". Its {@code latest} and {@code release} stay as they are, as an npm packument's {@code dist-tags} do,
+     * since the guide speaks only of the version list. A checksum sibling is computed from the list as served, so a
+     * client verifying it still agrees with what it read. Empty, leaving {@code artifact} to be served as stored,
+     * for any other file and for a package no status change has touched; {@code artifact} is consumed otherwise.
+     */
+    private Optional<Response> listedVersionsOnly(MavenRequestScope scope, String domain, String repository,
+            String gav, StreamedArtifact artifact) {
+        String filename = gav.substring(gav.lastIndexOf('/') + 1);
+        boolean metadata = filename.equals(METADATA_FILE);
+        Function<byte[], String> checksum = filename.startsWith(METADATA_FILE + ".")
+                ? METADATA_CHECKSUMS.get(filename.substring(METADATA_FILE.length() + 1)) : null;
+        Optional<String[]> coordinate = parseNamespaceAndPackageName(gav).filter(c -> c[2] == null);
+        if ((!metadata && checksum == null) || coordinate.isEmpty()) {
+            return Optional.empty();
+        }
+        Set<String> leftOut = service.containerBackedVersionsLeftOffPackageLists(scope.owner(), scope.region(),
+                domain, repository, "maven", coordinate.get()[0], coordinate.get()[1]);
+        if (leftOut.isEmpty()) {
+            return Optional.empty();
+        }
+        byte[] body;
+        try (InputStream content = artifact.content()) {
+            body = content.readAllBytes();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        Optional<byte[]> stored = metadata ? Optional.of(body) : reposilite.fetchArtifact(scope.repoId(),
+                gav.substring(0, gav.length() - filename.length()) + METADATA_FILE).map(FetchedArtifact::content);
+        if (stored.isPresent()) {
+            String xml = new String(stored.get(), StandardCharsets.UTF_8);
+            String listed = withoutVersions(xml, leftOut);
+            if (!listed.equals(xml)) {
+                byte[] listedBytes = listed.getBytes(StandardCharsets.UTF_8);
+                body = metadata ? listedBytes : checksum.apply(listedBytes).getBytes(StandardCharsets.UTF_8);
+            }
+        }
+        return Optional.of(Response.ok(body).type(artifact.contentType()).header("Content-Length", body.length)
+                .build());
+    }
+
+    /**
+     * {@code metadataXml} without the {@code <version>} entries of its {@code versions} list that {@code leftOut}
+     * names, each with its own line; everything else, {@code latest} and {@code release} included, unchanged.
+     */
+    static String withoutVersions(String metadataXml, Set<String> leftOut) {
+        int start = metadataXml.indexOf("<versions>");
+        int end = start < 0 ? -1 : metadataXml.indexOf("</versions>", start);
+        if (end < 0) {
+            return metadataXml;
+        }
+        Matcher entry = LISTED_VERSION.matcher(metadataXml.substring(start, end));
+        StringBuilder kept = new StringBuilder();
+        while (entry.find()) {
+            entry.appendReplacement(kept, leftOut.contains(entry.group(1).strip()) ? ""
+                    : Matcher.quoteReplacement(entry.group()));
+        }
+        entry.appendTail(kept);
+        return metadataXml.substring(0, start) + kept + metadataXml.substring(end);
     }
 
     @HEAD
